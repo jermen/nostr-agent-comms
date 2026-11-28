@@ -278,8 +278,12 @@ test('stateless inbox, public/private message state and reply', async t => {
     assert.equal(set.changed, true)
     assert.equal(set.message.handled_by, 'desk:monitoring')
     assert.equal(set.message.private_state, null)
-    // A retry with the same value publishes nothing.
+    // A retry with the same value publishes nothing: the self-addressed wraps stay exactly the same.
+    const selfWraps = () => [relay1, relay2].map(r => [...r.events.values()]
+      .filter(e => e.tags.some(t => t[0] === 'p' && t[1] === b.pubkey)).map(e => e.id).sort())
+    const wrapsBefore = selfWraps()
     assert.equal((await run('b', ['handled', 'set', target, 'desk:monitoring'])).changed, false)
+    assert.deepEqual(selfWraps(), wrapsBefore)
     // Never sent to the correspondent, and invisible on the sender's copy.
     assert.equal(wrapsForA(), before)
     assert.equal(find(await run('a', ['inbox', '--all']), target).handled_by, null)
@@ -344,6 +348,41 @@ test('stateless inbox, public/private message state and reply', async t => {
     const related = inbox.errors.filter(e => /handling/.test(e.error))
     assert.equal(related.length, forged.length, JSON.stringify(inbox.errors, null, 2))
     assert.ok(inbox.handling_events >= 4)
+  })
+
+  await t.test('16. handling writes refuse an incomplete inbox read', async () => {
+    const target = (await run('a', ['send', b.npub], { input: 'Fifth request' })).message_id
+    // The only set marker lives on relay 2, as if relay 1 never received it.
+    const skB = await secretKey('b')
+    const set = nip59.wrapEvent({
+      kind: 78, created_at: Math.floor(Date.now() / 1000), content: JSON.stringify({ handled_by: 'desk:hidden' }),
+      tags: [['d', 'nostr-agent-message-handling-v1'], ['e', target], ['op', 'set']],
+    }, skB, b.pubkey)
+    relay2.inject(set)
+    assert.equal(find(await run('b', ['inbox']), target).handled_by, 'desk:hidden')
+    // A second workstation whose relay 2 is unreachable can't see that marker.
+    await fs.mkdir(path.join(root, 'b3'), { mode: 0o700 })
+    await fs.copyFile(path.join(root, 'b', 'key'), path.join(root, 'b3', 'key'))
+    await fs.chmod(path.join(root, 'b3', 'key'), 0o600)
+    const config = JSON.parse(await fs.readFile(path.join(root, 'b', 'config.json'), 'utf8'))
+    config.inbox_relays = [relay1.url, 'ws://127.0.0.1:1']
+    await fs.writeFile(path.join(root, 'b3', 'config.json'), JSON.stringify(config), { mode: 0o600 })
+    const seen = find(await run('b3', ['inbox']), target)
+    assert.equal(seen.handled_by, null)
+    const count = () => relay1.events.size + relay2.events.size
+    const before = count()
+    for (const args of [['handled', 'clear', target], ['handled', 'set', target, 'desk:other']]) {
+      const refused = await run('b3', args, { expected: 1 })
+      assert.match(refused.error, /complete inbox read; nothing was written .*127\.0\.0\.1:1/)
+    }
+    // A truncated read is refused the same way, even with every relay up.
+    const truncated = await run('b', ['handled', 'clear', target, '--limit', '1'], { expected: 1 })
+    assert.match(truncated.error, /truncated at 1 gift wraps per relay/)
+    assert.equal(count(), before)
+    assert.equal(find(await run('b', ['inbox']), target).handled_by, 'desk:hidden')
+    // With a complete read the clear goes through and every workstation agrees.
+    assert.equal((await run('b', ['handled', 'clear', target])).previous_handled_by, 'desk:hidden')
+    assert.equal(find(await run('b', ['inbox']), target).handled_by, null)
   })
 
   await t.test('private state can be reopened and the ticket cleared', async () => {

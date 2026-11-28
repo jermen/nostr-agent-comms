@@ -218,7 +218,7 @@ nostr-agent handled set <message-id> desk:monitoring --json   # 1-64 printable c
 nostr-agent handled clear <message-id> --json
 ```
 
-Setting the current value again publishes nothing. The result reports `previous_handled_by`, `handled_by`, `changed`, the published `event_id`, `self_copy` relay results and the updated `message`; the inbox shows `handled_by` and `handled_at` on every incoming message.
+Both commands need a complete inbox read: if any of your DM inbox relays fails to answer, or the read is truncated at `--limit`, they fail and write nothing, because a marker held only there would otherwise be missed (a `clear` would report success while the old marker survives). Retry later or raise `--limit`. Setting the current value again publishes nothing. The result reports `previous_handled_by`, `handled_by`, `changed`, the published `event_id`, `self_copy` relay results and the updated `message`; the inbox shows `handled_by` and `handled_at` on every incoming message.
 
 The marker is evidence of handling, not a lock: two workstations can both see `null` and hand the same message off, or a process can deliver a message and crash before setting the marker. Receivers should use the message id as an idempotency key.
 

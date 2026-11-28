@@ -1600,6 +1600,19 @@ async function main() {
       }
       const messageId = parseMessageRef(nostr, eventId)
       const inbox = await loadInbox(ctx, limit)
+      // The current marker is only known from a complete read: a marker held only by a relay
+      // that failed, or beyond a truncated window, would make a set or clear acknowledge a
+      // state it never saw (e.g. a clear that writes nothing while the old handler survives).
+      const failed = inbox.relay_status.filter(r => !r.ok)
+      if (failed.length || inbox.truncated) {
+        const reasons = [
+          ...failed.map(r => `${r.relay}: ${r.error || 'no answer'}`),
+          ...(inbox.truncated ? [`truncated at ${inbox.limit} gift wraps per relay; raise --limit`] : []),
+        ]
+        const err = new Error(`handling markers need a complete inbox read; nothing was written (${reasons.join('; ')})`)
+        err.details = { relay_status: inbox.relay_status, truncated: inbox.truncated }
+        throw err
+      }
       const message = findMessage(inbox, messageId)
       const result = await changeHandling(ctx, inbox, message, handledBy)
       out({ ok: true, ...result, message })
