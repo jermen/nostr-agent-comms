@@ -377,12 +377,52 @@ test('stateless inbox, public/private message state and reply', async t => {
     }
     // A truncated read is refused the same way, even with every relay up.
     const truncated = await run('b', ['handled', 'clear', target, '--limit', '1'], { expected: 1 })
-    assert.match(truncated.error, /truncated at 1 gift wraps per relay/)
+    assert.match(truncated.error, /truncated at 1 gift wraps; raise --limit/)
     assert.equal(count(), before)
     assert.equal(find(await run('b', ['inbox']), target).handled_by, 'desk:hidden')
     // With a complete read the clear goes through and every workstation agrees.
     assert.equal((await run('b', ['handled', 'clear', target])).previous_handled_by, 'desk:hidden')
     assert.equal(find(await run('b', ['inbox']), target).handled_by, null)
+  })
+
+  await t.test('17. a later page failing after a good first page also refuses', async () => {
+    const target = (await run('a', ['send', b.npub], { input: 'Sixth request' })).message_id
+    // By now relay 2 holds more than 20 pages of 3: a capped read is incomplete too, so the
+    // healthy workstation reads it with full pages.
+    relay2.maxLimit = 500
+    await run('b', ['handled', 'set', target, 'desk:paged'])
+    // Relay 2 serves 3 wraps per page; from page 2 on it never answers (a timeout).
+    await fs.mkdir(path.join(root, 'b4'), { mode: 0o700 })
+    await fs.copyFile(path.join(root, 'b', 'key'), path.join(root, 'b4', 'key'))
+    await fs.chmod(path.join(root, 'b4', 'key'), 0o600)
+    const config = JSON.parse(await fs.readFile(path.join(root, 'b', 'config.json'), 'utf8'))
+    config.query_timeout_ms = 1500
+    await fs.writeFile(path.join(root, 'b4', 'config.json'), JSON.stringify(config), { mode: 0o600 })
+    relay2.maxLimit = 3
+    relay2.stallLaterPages = true
+    try {
+      const inbox = await run('b4', ['inbox'])
+      const status = inbox.relay_status.find(r => r.relay === relay2.url)
+      assert.equal(status.ok, true)
+      assert.equal(status.complete, false)
+      assert.equal(status.truncated, false)
+      const count = () => relay1.events.size + relay2.events.size
+      const before = count()
+      for (const args of [['handled', 'clear', target], ['handled', 'set', target, 'desk:paged'], ['handled', 'set', target, 'desk:other']]) {
+        const refused = await run('b4', args, { expected: 1 })
+        assert.match(refused.error, /complete inbox read; nothing was written .*page 2 failed/)
+      }
+      assert.equal(count(), before)
+    } finally {
+      relay2.stallLaterPages = false
+      relay2.maxLimit = 500
+    }
+    assert.equal(find(await run('b', ['inbox']), target).handled_by, 'desk:paged')
+    assert.equal((await run('b4', ['handled', 'clear', target])).changed, true)
+    // With small pages again the page cap leaves the read incomplete: refused as well.
+    relay2.maxLimit = 3
+    const capped = await run('b', ['handled', 'set', target, 'desk:capped'], { expected: 1 })
+    assert.match(capped.error, /stopped after 20 pages/)
   })
 
   await t.test('private state can be reopened and the ticket cleared', async () => {

@@ -918,7 +918,9 @@ function buildInbox(nostr, config, sk, selfPubkey, wraps) {
 // per-request limit (often at 100-500) below the requested inbox limit.
 async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeoutMs, byId) {
   const seenHere = new Set()
-  const status = { relay, ok: false, events: 0, pages: 0 }
+  // ok: at least one page answered. complete: read to the end (a page brought nothing new);
+  // a later page failing, the page cap or the limit leave it incomplete.
+  const status = { relay, ok: false, complete: false, events: 0, pages: 0 }
   let until
   while (seenHere.size < limit && status.pages < MAX_RELAY_PAGES) {
     const filter = { kinds: [KIND_GIFT_WRAP], '#p': [selfPubkey], limit: Math.min(RELAY_PAGE_LIMIT, limit - seenHere.size) }
@@ -940,7 +942,10 @@ async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeou
       oldest = Math.min(oldest, event.created_at)
       if (!byId.has(event.id)) byId.set(event.id, event)
     }
-    if (!fresh) break
+    if (!fresh) {
+      status.complete = true
+      break
+    }
     // Inclusive bound: events sharing the boundary second are deduplicated above.
     until = oldest
   }
@@ -1603,12 +1608,12 @@ async function main() {
       // The current marker is only known from a complete read: a marker held only by a relay
       // that failed, or beyond a truncated window, would make a set or clear acknowledge a
       // state it never saw (e.g. a clear that writes nothing while the old handler survives).
-      const failed = inbox.relay_status.filter(r => !r.ok)
-      if (failed.length || inbox.truncated) {
-        const reasons = [
-          ...failed.map(r => `${r.relay}: ${r.error || 'no answer'}`),
-          ...(inbox.truncated ? [`truncated at ${inbox.limit} gift wraps per relay; raise --limit`] : []),
-        ]
+      const incomplete = inbox.relay_status.filter(r => !r.complete)
+      if (incomplete.length) {
+        const reasons = incomplete.map(r => `${r.relay}: ${
+          r.error ? (r.ok ? `page ${r.pages} failed: ${r.error}` : r.error)
+            : r.truncated ? `truncated at ${inbox.limit} gift wraps; raise --limit`
+              : `stopped after ${r.pages} pages`}`)
         const err = new Error(`handling markers need a complete inbox read; nothing was written (${reasons.join('; ')})`)
         err.details = { relay_status: inbox.relay_status, truncated: inbox.truncated }
         throw err
