@@ -81,15 +81,27 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# When run from a checkout, use that checkout. When piped to bash, fetch a
-# clean source archive from GitHub first.
+# A checkout or source archive keeps the skill in skills/<name>/, where skill
+# managers such as ai-rulez look for it. An installed copy, and archives of refs
+# from before that move, keep it at the root.
+skill_subdir="skills/$skill_name"
+find_skill_root() {
+  if [[ -f "$1/$skill_subdir/SKILL.md" ]]; then
+    printf '%s\n' "$1/$skill_subdir"
+  elif [[ -f "$1/SKILL.md" && -f "$1/scripts/install-nostr-agent.sh" ]]; then
+    printf '%s\n' "$1"
+  fi
+}
+
+# When run from a checkout or an installed copy, use it. When piped to bash,
+# fetch a clean source archive from GitHub first.
 source_root=""
+skill_root=""
 script_path=${BASH_SOURCE[0]:-}
 if [[ -n "$script_path" && -f "$script_path" ]]; then
   candidate=$(CDPATH='' cd -- "$(dirname -- "$script_path")" && pwd)
-  if [[ -f "$candidate/SKILL.md" && -f "$candidate/scripts/install-nostr-agent.sh" ]]; then
-    source_root=$candidate
-  fi
+  skill_root=$(find_skill_root "$candidate")
+  [[ -n "$skill_root" ]] && source_root=$candidate
 fi
 
 fetch_archive() {
@@ -110,14 +122,17 @@ if [[ -z "$source_root" ]]; then
   echo "Downloading ${repo}@${ref}..." >&2
   fetch_archive "$archive_url" | tar -xzf - -C "$tmp_root" --strip-components=1
   source_root=$tmp_root
+  skill_root=$(find_skill_root "$tmp_root")
+  [[ -n "$skill_root" ]] || { echo "Invalid source tree: missing $skill_subdir/SKILL.md" >&2; exit 1; }
 fi
 
 for required in \
-  "$source_root/SKILL.md" \
-  "$source_root/scripts/install-nostr-agent.sh" \
-  "$source_root/scripts/nostr-agent/nostr-agent.mjs" \
-  "$source_root/scripts/nostr-agent/package.json" \
-  "$source_root/scripts/nostr-agent/package-lock.json"; do
+  "$source_root/install.sh" \
+  "$skill_root/SKILL.md" \
+  "$skill_root/scripts/install-nostr-agent.sh" \
+  "$skill_root/scripts/nostr-agent/nostr-agent.mjs" \
+  "$skill_root/scripts/nostr-agent/package.json" \
+  "$skill_root/scripts/nostr-agent/package-lock.json"; do
   [[ -f "$required" ]] || { echo "Invalid source tree: missing ${required#"$source_root"/}" >&2; exit 1; }
 done
 
@@ -133,18 +148,20 @@ copy_skill() {
   parent=$(dirname -- "$dest")
 
   if (( dry_run )); then
-    printf 'Would install skill: %s -> %s\n' "$source_root" "$dest"
+    printf 'Would install skill: %s -> %s\n' "$skill_root" "$dest"
     return
   fi
 
   mkdir -p -- "$parent"
   stage=$(mktemp -d "$parent/.${skill_name}.XXXXXXXX")
 
-  # Copy only the skill payload. Exclude local dependency/build directories if
-  # this installer is being run from a developer checkout.
+  # Copy only the skill payload, plus this installer so the copy can install
+  # again on its own. Exclude local dependency/build directories if this
+  # installer is being run from a developer checkout.
   tar --exclude='.git' --exclude='node_modules' \
-    -C "$source_root" -cf - SKILL.md install.sh agents references scripts \
+    -C "$skill_root" -cf - SKILL.md agents references scripts \
     | tar -C "$stage" -xf -
+  tar -C "$source_root" -cf - install.sh | tar -C "$stage" -xf -
 
   rm -rf -- "$dest"
   mv -- "$stage" "$dest"
@@ -153,9 +170,9 @@ copy_skill() {
 
 if (( install_cli )); then
   if (( dry_run )); then
-    bash "$source_root/scripts/install-nostr-agent.sh" --dry-run
+    bash "$skill_root/scripts/install-nostr-agent.sh" --dry-run
   else
-    bash "$source_root/scripts/install-nostr-agent.sh"
+    bash "$skill_root/scripts/install-nostr-agent.sh"
   fi
 fi
 

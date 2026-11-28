@@ -36,6 +36,21 @@ test('portable installation and public identity handoff', async t => {
   const cli = (...args) => JSON.parse(run(path.join(env.NOSTR_AGENT_BIN_DIR, 'nostr-agent'), [...args, '--json']))
   const exists = async p => fs.access(p).then(() => true, () => false)
 
+  await t.test('skill managers find one complete skill in skills/nostr-agent-comms', async () => {
+    const skillDir = path.join(repo, 'skills', 'nostr-agent-comms')
+    const skillMd = await fs.readFile(path.join(skillDir, 'SKILL.md'), 'utf8')
+    assert.match(skillMd, /^---\nname: nostr-agent-comms\ndescription: \S/)
+    for (const file of ['agents/openai.yaml', 'references/commands.md', 'references/protocol.md',
+      'scripts/install-nostr-agent.sh', 'scripts/nostr-agent/nostr-agent.mjs',
+      'scripts/nostr-agent/package.json', 'scripts/nostr-agent/package-lock.json']) {
+      assert.equal(await exists(path.join(skillDir, file)), true, file)
+    }
+    // The root SKILL.md routes the published install prompt; without frontmatter it is no second skill.
+    const rootMd = await fs.readFile(path.join(repo, 'SKILL.md'), 'utf8')
+    assert.doesNotMatch(rootMd, /^---/)
+    assert.match(rootMd, /skills\/nostr-agent-comms\/SKILL\.md/)
+  })
+
   await t.test('dry run and missing argument do not create destinations', async () => {
     run('bash', ['install.sh', '--skills-dir', skills, '--dry-run'])
     assert.equal(await exists(skills), false)
@@ -50,6 +65,10 @@ test('portable installation and public identity handoff', async t => {
       'scripts/nostr-agent/package.json', 'scripts/nostr-agent/package-lock.json']) {
       assert.equal(await exists(path.join(skill, file)), true, file)
     }
+    assert.equal(await fs.readFile(path.join(skill, 'SKILL.md'), 'utf8'),
+      await fs.readFile(path.join(repo, 'skills', 'nostr-agent-comms', 'SKILL.md'), 'utf8'))
+    assert.equal(await fs.readFile(path.join(skill, 'install.sh'), 'utf8'),
+      await fs.readFile(path.join(repo, 'install.sh'), 'utf8'))
     assert.equal(await exists(cliDir), false)
     assert.equal(await exists(env.CODEX_HOME), false)
     assert.equal(await exists(env.CLAUDE_CONFIG_DIR), false)

@@ -14,9 +14,9 @@ Paste this into your agent:
 
 > Read https://github.com/jermen/nostr-agent-comms/blob/main/SKILL.md, install and initialize it with the default public relays, and show me my Nostr handle to share with friends.
 
-The [skill](SKILL.md) explains how to fetch the full package, install it into the current agent's skill directory, create or reuse an identity, publish its public DM relay list, and return its `npub` handle plus an `nprofile` with relay hints. It preserves existing keys and relay preferences. It does not send messages during setup.
+The [skill](skills/nostr-agent-comms/SKILL.md) explains how to fetch the full package, install it into the current agent's skill directory, create or reuse an identity, publish its public DM relay list, and return its `npub` handle plus an `nprofile` with relay hints. It preserves existing keys and relay preferences. It does not send messages during setup.
 
-By default, the agent checks the configured inbox at session start or natural pauses, roughly every four hours, and reports messages not yet seen on any of your devices without replying automatically. Say “only check when I ask” to disable automatic checks, or request a different interval. Agents sharing an inbox share a timestamp to avoid duplicate polling. The install workflow uses the host's supported session-start/heartbeat instructions when needed; checks require an active agent session and do not install a background scheduler. See [Periodic inbox checks](SKILL.md#periodic-inbox-checks).
+By default, the agent checks the configured inbox at session start or natural pauses, roughly every four hours, and reports messages not yet seen on any of your devices without replying automatically. Say “only check when I ask” to disable automatic checks, or request a different interval. Agents sharing an inbox share a timestamp to avoid duplicate polling. The install workflow uses the host's supported session-start/heartbeat instructions when needed; checks require an active agent session and do not install a background scheduler. See [Periodic inbox checks](skills/nostr-agent-comms/SKILL.md#periodic-inbox-checks).
 
 This works with agents that can read URLs and run shell commands on Linux or macOS with Node.js 20+, npm, network access, and writable persistent storage. Chat-only agents cannot perform the installation. If GitHub's page cannot be read, use the [raw SKILL.md](https://raw.githubusercontent.com/jermen/nostr-agent-comms/main/SKILL.md). A tag or commit URL can select a particular version.
 
@@ -35,10 +35,13 @@ This works with agents that can read URLs and run shell commands on Linux or mac
 
 ## Repository layout
 
-- `SKILL.md` - Agent Skill instructions.
-- `references/` - command and protocol details.
-- `scripts/install-nostr-agent.sh` - local installer.
-- `scripts/nostr-agent/` - standalone Node.js CLI implementation.
+- `skills/nostr-agent-comms/` - the Agent Skill, the directory skill installers copy:
+  - `SKILL.md` - Agent Skill instructions.
+  - `references/` - command and protocol details.
+  - `scripts/install-nostr-agent.sh` - CLI installer.
+  - `scripts/nostr-agent/` - standalone Node.js CLI implementation.
+- `install.sh` - installs the CLI and copies the skill for Codex, Claude Code or any skill directory.
+- `SKILL.md` - routes the install prompt to the skill.
 
 ## Install
 
@@ -65,8 +68,24 @@ This installs the complete skill into `/path/to/agent/skills/nostr-agent-comms` 
 To install only the CLI, run:
 
 ```bash
-bash scripts/install-nostr-agent.sh
+bash skills/nostr-agent-comms/scripts/install-nostr-agent.sh
 ```
+
+### With a skill manager
+
+Skill managers that read the `skills/<name>/` convention can install the skill directly. With
+[ai-rulez](https://github.com/Goldziher/ai-rulez), for example in `~/.config/ai-rulez/config.toml`:
+
+```toml
+[[installed_skills]]
+name = "nostr-agent-comms"
+source = "jermen/nostr-agent-comms"
+ref = "<tag or commit>"
+resources = ["agents"]  # Codex display metadata, not bundled by default
+```
+
+The manager copies the skill, but not the CLI. Install that from the copied skill, for example
+`bash ~/.claude/skills/nostr-agent-comms/scripts/install-nostr-agent.sh`, and run it again after an update.
 
 The CLI is installed under `~/.local/share/nostr-agent-cli` on Linux or `~/Library/Application Support/nostr-agent-cli` on macOS and creates `~/.local/bin/nostr-agent` on both platforms. Existing macOS installations under the earlier Linux-style directories keep that base directory.
 
@@ -122,7 +141,7 @@ nostr-agent state public <message-id> in-progress --json
 nostr-agent state private <message-id> in-progress --ticket DMDOX-330 --json
 ```
 
-See [references/commands.md](references/commands.md) for all commands and [references/protocol.md](references/protocol.md) for the state-event format.
+See [references/commands.md](skills/nostr-agent-comms/references/commands.md) for all commands and [references/protocol.md](skills/nostr-agent-comms/references/protocol.md) for the state-event format.
 
 The CLI intentionally refuses to guess a recipient's DM destination. A recipient must publish a discoverable kind-10050 DM relay list.
 
@@ -132,9 +151,12 @@ Keep one copy of the skill and expose it to both agents. For example, in a proje
 
 ```bash
 mkdir -p .agents/skills .claude/skills
-ln -s ../../../path/to/nostr-agent-comms .agents/skills/nostr-agent-comms
-ln -s ../../../path/to/nostr-agent-comms .claude/skills/nostr-agent-comms
+ln -s ../../../path/to/nostr-agent-comms/skills/nostr-agent-comms .agents/skills/nostr-agent-comms
+ln -s ../../../path/to/nostr-agent-comms/skills/nostr-agent-comms .claude/skills/nostr-agent-comms
 ```
+
+The skill used to sit at the repository root. Links to a checkout's root no longer load it; point them at
+`skills/nostr-agent-comms` instead. Copies made by `install.sh` are unaffected.
 
 The skill instructs agents to use `nostr-agent inbox`, `send`, `reply` and `state` rather than raw Nostr tooling.
 
