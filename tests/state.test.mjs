@@ -17,7 +17,7 @@ test('stateless inbox, public/private message state and reply', async t => {
   t.after(() => fs.rm(root, { recursive: true, force: true }))
   const cliDir = path.join(root, 'cli')
   const binDir = path.join(root, 'bin')
-  const install = spawnSync('bash', [path.join(repo, 'scripts', 'install-nostr-agent.sh')], {
+  const install = spawnSync('bash', [path.join(repo, 'skills', 'nostr-agent-comms', 'scripts', 'install-nostr-agent.sh')], {
     env: { ...process.env, NOSTR_AGENT_INSTALL_DIR: cliDir, NOSTR_AGENT_BIN_DIR: binDir, npm_config_cache: path.join(root, 'npm cache') },
     encoding: 'utf8',
     timeout: 180000,
