@@ -116,6 +116,8 @@ nostr-agent state private "$message_id" todo --clear-ticket --json
 
 Public state goes to the correspondent's DM relays and a self-copy to yours; a `warnings` entry means the correspondent copy was not accepted, and relay acceptance never proves the correspondent read it. Private state goes only to your own DM relays. Changing one dimension never changes the other. A ticket stays attached through later private transitions until `--clear-ticket`.
 
+When messages are handed off to another agent or session, record the acknowledged handoff once the receiver has accepted it: `nostr-agent handled set "$message_id" <who> --json` (`handled clear` removes it). It is private, independent of state, shown as `handled_by` in the inbox, and evidence rather than a lock: receivers should ignore a message id they already handled. Never set it merely because a message was surfaced or opened.
+
 ## Message references
 
 Every message has a `ref`: a NIP-21 URI such as `nostr:nevent1…` naming the message, its author and kind 14. Users paste it into prompts, for example with `i` in the Herdr Nostr Inbox popup: "Process message nostr:nevent1…". Every command that takes a message id also accepts the ref, `nevent1…`, `note1…` or the hex id, and `send` returns the new message's `message_ref`.

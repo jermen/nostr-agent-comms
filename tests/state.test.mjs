@@ -270,6 +270,82 @@ test('stateless inbox, public/private message state and reply', async t => {
     assert.equal(find(inbox, messageId).public_state, 'done')
   })
 
+  await t.test('13. a handling marker is private and independent of state', async () => {
+    const target = (await run('a', ['send', b.npub], { input: 'Please review !91' })).message_id
+    const wrapsForA = () => [...relay1.events.values()].filter(e => e.tags.some(t => t[0] === 'p' && t[1] === a.pubkey)).length
+    const before = wrapsForA()
+    const set = await run('b', ['handled', 'set', target, 'desk:monitoring'])
+    assert.equal(set.changed, true)
+    assert.equal(set.message.handled_by, 'desk:monitoring')
+    assert.equal(set.message.private_state, null)
+    // A retry with the same value publishes nothing.
+    assert.equal((await run('b', ['handled', 'set', target, 'desk:monitoring'])).changed, false)
+    // Never sent to the correspondent, and invisible on the sender's copy.
+    assert.equal(wrapsForA(), before)
+    assert.equal(find(await run('a', ['inbox', '--all']), target).handled_by, null)
+    // State writes (an old client marking read, a ticket) leave the marker alone.
+    await run('b', ['message', 'open', target])
+    await run('b', ['state', 'private', target, 'todo', '--ticket', 'INFAPE-1'])
+    const message = find(await run('b2', ['inbox']), target)
+    assert.equal(message.handled_by, 'desk:monitoring')
+    assert.equal(message.private_state, 'todo')
+    assert.equal(message.ticket_id, 'INFAPE-1')
+    // Only incoming messages, valid labels and one operation.
+    await run('a', ['handled', 'set', target, 'desk:x'], { expected: 1 })
+    await run('b', ['handled', 'set', target, 'x'.repeat(65)], { expected: 1 })
+    await run('b', ['handled', 'set', target], { expected: 1 })
+    await run('b', ['handled', 'clear', target, 'desk:x'], { expected: 1 })
+  })
+
+  await t.test('14. clear, delayed set and ties fold deterministically', async () => {
+    const target = (await run('a', ['send', b.npub], { input: 'Third request' })).message_id
+    await run('b', ['handled', 'set', target, 'desk:oncall'])
+    const cleared = await run('b2', ['handled', 'clear', target])
+    assert.equal(cleared.previous_handled_by, 'desk:oncall')
+    assert.equal(find(await run('b', ['inbox']), target).handled_by, null)
+    const skB = await secretKey('b')
+    const marker = (op, createdAt, content = '') => nip59.wrapEvent({
+      kind: 78, created_at: createdAt, content,
+      tags: [['d', 'nostr-agent-message-handling-v1'], ['e', target], ['op', op]],
+    }, skB, b.pubkey)
+    // A set written before the clear but arriving after it stays overridden.
+    injectWrap(marker('set', cleared.created_at - 1, JSON.stringify({ handled_by: 'desk:late' })))
+    assert.equal(find(await run('b', ['inbox']), target).handled_by, null)
+    // Two markers with the same timestamp: the lower event id wins, everywhere.
+    const at = cleared.created_at + 100
+    const x = marker('set', at, JSON.stringify({ handled_by: 'desk:x' }))
+    const y = marker('set', at, JSON.stringify({ handled_by: 'desk:y' }))
+    injectWrap(x)
+    injectWrap(y)
+    const ids = [x, y].map(w => ({ by: JSON.parse(nip59.unwrapEvent(w, skB).content).handled_by, id: nip59.unwrapEvent(w, skB).id }))
+    const winner = ids.sort((p, q) => p.id.localeCompare(q.id))[0].by
+    assert.equal(find(await run('b', ['inbox']), target).handled_by, winner)
+    assert.equal(find(await run('b2', ['inbox']), target).handled_by, winner)
+  })
+
+  await t.test('15. forged and malformed handling markers are ignored and reported', async () => {
+    const target = (await run('a', ['send', b.npub], { input: 'Fourth request' })).message_id
+    const skA = await secretKey('a')
+    const skB = await secretKey('b')
+    const marker = (op, content = '') => ({
+      kind: 78, created_at: Math.floor(Date.now() / 1000) + 60, content,
+      tags: [['d', 'nostr-agent-message-handling-v1'], ['e', target], ['op', op]],
+    })
+    const forged = [
+      // The correspondent must not set our marker.
+      nip59.wrapEvent(marker('set', JSON.stringify({ handled_by: 'desk:spoof' })), skA, b.pubkey),
+      nip59.wrapEvent(marker('take', ''), skB, b.pubkey),
+      nip59.wrapEvent(marker('set', ''), skB, b.pubkey),
+      nip59.wrapEvent(marker('clear', JSON.stringify({ handled_by: 'x' })), skB, b.pubkey),
+    ]
+    forged.forEach(injectWrap)
+    const inbox = await run('b', ['inbox'])
+    assert.equal(find(inbox, target).handled_by, null)
+    const related = inbox.errors.filter(e => /handling/.test(e.error))
+    assert.equal(related.length, forged.length, JSON.stringify(inbox.errors, null, 2))
+    assert.ok(inbox.handling_events >= 4)
+  })
+
   await t.test('private state can be reopened and the ticket cleared', async () => {
     const result = await run('b', ['state', 'private', messageId, 'todo', '--clear-ticket'])
     assert.equal(result.previous_state, 'done')
