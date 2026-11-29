@@ -33,6 +33,12 @@ const PUBLISHABLE_STATES = {
 }
 const MAX_STATE_CONTENT_CHARS = 1024
 const MAX_TICKET_CHARS = 64
+// Who or what handled an incoming message (an acknowledged handoff), kept apart
+// from message state: its own kind-78 rumors with explicit set and clear
+// operations, so a client writing read/todo/done never drops the marker.
+const HANDLING_D_TAG = 'nostr-agent-message-handling-v1'
+const HANDLING_OPS = ['set', 'clear']
+const MAX_HANDLED_BY_CHARS = 64
 const HEX64 = /^[0-9a-f]{64}$/
 
 const DEFAULT_BOOTSTRAP_RELAYS = [
@@ -120,6 +126,8 @@ Usage:
   ${TOOL} state public MESSAGE_ID read|in-progress|done [--limit N] [--json]
   ${TOOL} state private MESSAGE_ID read|todo|in-progress|done
       [--ticket ID | --clear-ticket] [--limit N] [--json]
+  ${TOOL} handled set MESSAGE_ID BY [--limit N] [--json]
+  ${TOOL} handled clear MESSAGE_ID [--limit N] [--json]
   ${TOOL} config [--json]
   ${TOOL} self-test
 
@@ -137,6 +145,9 @@ Inbox and message state:
   to yourself. Private state (read, todo, in-progress, done, optional ticket)
   is sent encrypted to yourself only. 'message open' marks an incoming message
   read in both dimensions without overwriting a more advanced state.
+  'handled set' records who or what took over an incoming message (BY, e.g.
+  desk:monitoring), encrypted to yourself only and independent of its state;
+  it stays until 'handled clear'. It is evidence of a handoff, not a lock.
 
 Security:
   The secret key is only read from NOSTR_AGENT_KEY_FILE or the ${TOOL} config
@@ -652,13 +663,21 @@ function tagValues(rumor, name) {
   return rumor.tags.filter(t => t[0] === name).map(t => t[1])
 }
 
-function validateTicket(value) {
-  if (typeof value !== 'string') throw new Error('ticket id must be a string')
-  const ticket = value.trim()
-  if (!ticket || [...ticket].length > MAX_TICKET_CHARS || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(ticket)) {
-    throw new Error(`ticket id must be 1-${MAX_TICKET_CHARS} printable characters`)
+function validateLabel(value, what, max) {
+  if (typeof value !== 'string') throw new Error(`${what} must be a string`)
+  const label = value.trim()
+  if (!label || [...label].length > max || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label)) {
+    throw new Error(`${what} must be 1-${max} printable characters`)
   }
-  return ticket
+  return label
+}
+
+function validateTicket(value) {
+  return validateLabel(value, 'ticket id', MAX_TICKET_CHARS)
+}
+
+function validateHandledBy(value) {
+  return validateLabel(value, 'handled_by', MAX_HANDLED_BY_CHARS)
 }
 
 function validateRumor(nostr, rumor) {
@@ -718,6 +737,40 @@ function parseStateRumor(rumor) {
   return { id: rumor.id, author: rumor.pubkey, created_at: rumor.created_at, message_id: messageId, scope, state, ticket_id: ticketId }
 }
 
+function isHandlingRumor(rumor) {
+  return rumor.kind === KIND_APP_DATA && tagValues(rumor, 'd').includes(HANDLING_D_TAG)
+}
+
+// Validates a kind-78 handling rumor: ['op', 'set'] with {"handled_by": "..."},
+// or ['op', 'clear'] with empty content. Authorship is checked later.
+function parseHandlingRumor(rumor) {
+  const single = name => {
+    const values = tagValues(rumor, name)
+    if (values.length !== 1) throw new Error(`handling event needs exactly one '${name}' tag`)
+    return values[0]
+  }
+  if (single('d') !== HANDLING_D_TAG) throw new Error('handling event has an unexpected d tag')
+  const messageId = single('e')
+  if (!HEX64.test(messageId)) throw new Error('handling event has an invalid message e tag')
+  const op = single('op')
+  if (!HANDLING_OPS.includes(op)) throw new Error(`handling event has unknown op '${preview(op)}'`)
+  if (rumor.content.length > MAX_STATE_CONTENT_CHARS) throw new Error('handling event content is unreasonably large')
+  let handledBy = null
+  if (op === 'set') {
+    let body
+    try {
+      body = JSON.parse(rumor.content)
+    } catch {
+      throw new Error('handling set event content is not JSON')
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('handling set event content is not a JSON object')
+    handledBy = validateHandledBy(body.handled_by)
+  } else if (rumor.content) {
+    throw new Error('handling clear event must have empty content')
+  }
+  return { id: rumor.id, author: rumor.pubkey, created_at: rumor.created_at, message_id: messageId, op, handled_by: handledBy }
+}
+
 // Newest inner created_at wins per (message, scope); equal timestamps fall back
 // to the lowest event id, like NIP-01 replaceable events.
 function newerState(current, candidate) {
@@ -755,6 +808,7 @@ function buildInbox(nostr, config, sk, selfPubkey, wraps) {
 
   const messages = new Map()
   const states = []
+  const handlings = []
   for (const { rumor, wrap_id } of rumors.values()) {
     if (rumor.kind === KIND_CHAT_MESSAGE) {
       const sender = rumor.pubkey
@@ -777,7 +831,15 @@ function buildInbox(nostr, config, sk, selfPubkey, wraps) {
         private_state: null,
         private_state_at: null,
         ticket_id: null,
+        handled_by: null,
+        handled_at: null,
       })
+    } else if (isHandlingRumor(rumor)) {
+      try {
+        handlings.push({ ...parseHandlingRumor(rumor), wrap_id })
+      } catch (err) {
+        errors.push({ wrap_id, event_id: rumor.id, error: err.message })
+      }
     } else if (isStateRumor(rumor)) {
       try {
         states.push({ ...parseStateRumor(rumor), wrap_id })
@@ -821,19 +883,64 @@ function buildInbox(nostr, config, sk, selfPubkey, wraps) {
     }
   }
 
+  // Handling markers fold separately: newest set or clear per message wins,
+  // with the same tie-break as state. Only our own markers on incoming
+  // messages count; the correspondent never sees or sets them.
+  const handling = new Map()
+  for (const event of handlings) {
+    const message = messages.get(event.message_id)
+    if (!message) {
+      orphanedStates += 1
+      continue
+    }
+    if (event.author !== selfPubkey || message.direction !== 'in') {
+      errors.push({
+        wrap_id: event.wrap_id,
+        event_id: event.id,
+        error: `handling marker for message ${event.message_id} from unexpected author ${event.author} or on an outgoing message`,
+      })
+      continue
+    }
+    handling.set(event.message_id, newerState(handling.get(event.message_id), event))
+  }
+  for (const event of handling.values()) {
+    const message = messages.get(event.message_id)
+    message.handled_by = event.handled_by
+    message.handled_at = event.created_at
+  }
+
   // Inner kind-14 time, never the randomized gift-wrap time.
   const list = [...messages.values()].sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
-  return { messages: list, errors, state_events: states.length, orphaned_states: orphanedStates }
+  return { messages: list, errors, state_events: states.length, handling_events: handlings.length, orphaned_states: orphanedStates }
 }
 
 // Pages through each relay separately with `until`, because relays cap the
 // per-request limit (often at 100-500) below the requested inbox limit.
+//
+// `until` is inclusive, so every page after the first repeats the wraps of its
+// boundary second, and each request asks for the remaining budget plus those
+// repeats. A page that brings nothing new proves nothing by itself: the relay may
+// have filled its (unknown) cap with the repeats. Such a stalled page is followed
+// by a probe strictly below the boundary second, and only an empty probe ends the
+// history. Same-second ties: the stalled page asked for more wraps than it got, so
+// the boundary second is fully read unless the relay's cap is that small. That is
+// ruled out only when an earlier page returned more (no cap floor is assumed, so a
+// history read one wrap per page stays indeterminate); otherwise, and whenever the
+// probe still finds older wraps (which proves the cut), the read stays incomplete.
 async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeoutMs, byId) {
-  const seenHere = new Set()
-  const status = { relay, ok: false, events: 0, pages: 0 }
+  const seenHere = new Map() // id -> created_at
+  // ok: at least one page answered. complete: read to the end with nothing out of reach;
+  // a later page failing, the page cap, the limit or boundary ties possibly beyond the
+  // relay's cap leave it incomplete.
+  const status = { relay, ok: false, complete: false, events: 0, pages: 0 }
   let until
+  let stalledPage = 0 // wraps on the last page that brought only repeats (0: not probing)
+  let largestPage = 0 // the most wraps a page that brought new ones returned
+  let tiesCut = false
   while (seenHere.size < limit && status.pages < MAX_RELAY_PAGES) {
-    const filter = { kinds: [KIND_GIFT_WRAP], '#p': [selfPubkey], limit: Math.min(RELAY_PAGE_LIMIT, limit - seenHere.size) }
+    let repeats = 0
+    if (until !== undefined && !stalledPage) for (const at of seenHere.values()) if (at === until) repeats += 1
+    const filter = { kinds: [KIND_GIFT_WRAP], '#p': [selfPubkey], limit: Math.min(RELAY_PAGE_LIMIT, limit - seenHere.size + repeats) }
     if (until !== undefined) filter.until = until
     const q = await queryWithAuth(nostr, pool, sk, [relay], filter, timeoutMs)
     status.pages += 1
@@ -843,21 +950,43 @@ async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeou
     }
     status.ok = true
     let fresh = 0
+    let returned = 0
     let oldest = Infinity
     for (const event of q.events) {
-      if (event.kind !== KIND_GIFT_WRAP || typeof event.id !== 'string' || seenHere.has(event.id)) continue
+      if (event.kind !== KIND_GIFT_WRAP || typeof event.id !== 'string') continue
       if (!event.tags?.some(t => t[0] === 'p' && t[1] === selfPubkey)) continue
-      seenHere.add(event.id)
-      fresh += 1
+      returned += 1
       oldest = Math.min(oldest, event.created_at)
+      if (seenHere.has(event.id)) continue
+      seenHere.set(event.id, event.created_at)
+      fresh += 1
       if (!byId.has(event.id)) byId.set(event.id, event)
     }
-    if (!fresh) break
-    // Inclusive bound: events sharing the boundary second are deduplicated above.
-    until = oldest
+    if (fresh) {
+      // A probe that finds older wraps proves the stalled page was cut inside one second.
+      if (stalledPage) tiesCut = true
+      stalledPage = 0
+      largestPage = Math.max(largestPage, returned)
+      until = oldest // inclusive: the boundary second's wraps repeat and are skipped above
+      continue
+    }
+    if (!returned || stalledPage) {
+      // Nothing at or below the cursor: the history is exhausted. (A probe never repeats:
+      // everything seen is newer than its bound.)
+      // After a stalled page, no page ever showed the relay returning more wraps than it:
+      // even a single wrap may be the cut of a second holding more (e.g. a message and its
+      // marker). An empty first page has no boundary and nothing to doubt.
+      if (stalledPage > 0 && stalledPage >= largestPage) tiesCut = true
+      status.complete = !tiesCut
+      break
+    }
+    stalledPage = returned
+    until = oldest - 1
   }
   status.events = seenHere.size
   status.truncated = seenHere.size >= limit
+  if (status.truncated || tiesCut) status.complete = false
+  if (tiesCut) status.ties_beyond_cap = true
   return status
 }
 
@@ -1002,6 +1131,39 @@ async function changeState(ctx, inbox, message, scope, state, { ticket, clearTic
   message.private_state_at = published.created_at
   message.ticket_id = ticketId
   return { ...summary, changed: true, ...published }
+}
+
+// Sets or clears the handling marker of an incoming message. Publishes only to
+// ourselves. Setting the current value again publishes nothing.
+async function changeHandling(ctx, inbox, message, handledBy) {
+  const { nostr, pool, sk, config } = ctx
+  if (message.direction !== 'in') throw new Error('handling markers apply to incoming messages only')
+  const previous = message.handled_by
+  const summary = { message_id: message.id, previous_handled_by: previous, handled_by: handledBy }
+  if (handledBy === previous) return { ...summary, changed: false }
+  // Ordered after the marker it replaces, even within the same second.
+  const createdAt = Math.max(Math.floor(Date.now() / 1000), (message.handled_at || 0) + 1)
+  const template = {
+    kind: KIND_APP_DATA,
+    created_at: createdAt,
+    tags: [['d', HANDLING_D_TAG], ['e', message.id], ['op', handledBy === null ? 'clear' : 'set']],
+    content: handledBy === null ? '' : JSON.stringify({ handled_by: handledBy }),
+  }
+  const selfWrap = nostr.nip59.wrapEvent(template, sk, inbox.selfPubkey)
+  const relays = await publishWithAuth(nostr, pool, sk, inbox.ownInbox, selfWrap, config.query_timeout_ms)
+  const result = {
+    event_id: nostr.pure.getEventHash({ ...template, pubkey: inbox.selfPubkey }),
+    created_at: createdAt,
+    self_copy: { ok: relays.some(r => r.ok), wrap_id: selfWrap.id, relays },
+  }
+  if (!result.self_copy.ok) {
+    const err = new Error('handling marker was not accepted by any of your DM inbox relays')
+    err.details = result
+    throw err
+  }
+  message.handled_by = handledBy
+  message.handled_at = createdAt
+  return { ...summary, changed: true, ...result }
 }
 
 // The one convenience transition: opening an incoming message marks it read
@@ -1180,6 +1342,27 @@ function selfTest() {
     try { parseStateRumor(stateRumor([['e', messageId], ['scope', 'private'], ['state', 'todo']], content)) } catch { rejected = true }
     if (!rejected) throw new Error('oversized state rejection self-test failed')
   }
+  const handlingRumor = (tags, content = '') => ({
+    id: 'b'.repeat(64), pubkey: 'c'.repeat(64), created_at: 10, kind: KIND_APP_DATA, content,
+    tags: [['d', HANDLING_D_TAG], ['e', messageId], ...tags],
+  })
+  const set = parseHandlingRumor(handlingRumor([['op', 'set']], JSON.stringify({ handled_by: 'desk:monitoring' })))
+  const cleared = parseHandlingRumor(handlingRumor([['op', 'clear']]))
+  if (set.handled_by !== 'desk:monitoring' || cleared.op !== 'clear' || cleared.handled_by !== null) {
+    throw new Error('handling parsing self-test failed')
+  }
+  for (const [tags, content] of [
+    [[['op', 'take']], ''],
+    [[['op', 'set']], ''],
+    [[['op', 'set']], JSON.stringify({ handled_by: 'x'.repeat(MAX_HANDLED_BY_CHARS + 1) })],
+    [[['op', 'set']], JSON.stringify({ handled_by: 'desk\nmonitoring' })],
+    [[['op', 'clear']], JSON.stringify({ handled_by: 'x' })],
+    [[['op', 'set'], ['op', 'clear']], ''],
+  ]) {
+    let rejected = false
+    try { parseHandlingRumor(handlingRumor(tags, content)) } catch { rejected = true }
+    if (!rejected) throw new Error(`malformed handling rejection self-test failed for ${JSON.stringify(tags)} ${content}`)
+  }
   const a = { id: '2'.repeat(64), created_at: 5 }
   const b = { id: '1'.repeat(64), created_at: 5 }
   const c = { id: '3'.repeat(64), created_at: 6 }
@@ -1187,7 +1370,8 @@ function selfTest() {
   out({
     ok: true,
     tests: ['relay-normalization', 'unsafe-relay-rejection', 'newest-replaceable-event',
-      'state-parsing', 'malformed-state-rejection', 'oversized-state-rejection', 'state-folding'],
+      'state-parsing', 'malformed-state-rejection', 'oversized-state-rejection', 'state-folding',
+      'handling-parsing', 'malformed-handling-rejection'],
   })
 }
 
@@ -1395,6 +1579,7 @@ async function main() {
         messages: all ? inbox.messages : incoming,
         errors: inbox.errors,
         state_events: inbox.state_events,
+        handling_events: inbox.handling_events,
         orphaned_states: inbox.orphaned_states,
         relay_status: inbox.relay_status,
       })
@@ -1439,6 +1624,39 @@ async function main() {
       const inbox = await loadInbox(ctx, limit)
       const message = findMessage(inbox, messageId)
       const result = await changeState(ctx, inbox, message, scope, state, { ticket, clearTicket })
+      out({ ok: true, ...result, message })
+      return
+    }
+
+    if (command === 'handled') {
+      const action = args.shift()
+      const handledUsage = `usage: ${TOOL} handled set MESSAGE_ID BY\n       ${TOOL} handled clear MESSAGE_ID`
+      if (action !== 'set' && action !== 'clear') die(handledUsage)
+      const limit = consumeLimit(args, config)
+      const [eventId, by, ...rest] = args
+      if (!eventId || rest.length || (action === 'set') !== (by !== undefined)) die(handledUsage)
+      let handledBy = null
+      if (action === 'set') {
+        try { handledBy = validateHandledBy(by) } catch (err) { die(err.message) }
+      }
+      const messageId = parseMessageRef(nostr, eventId)
+      const inbox = await loadInbox(ctx, limit)
+      // The current marker is only known from a complete read: a marker held only by a relay
+      // that failed, or beyond a truncated window, would make a set or clear acknowledge a
+      // state it never saw (e.g. a clear that writes nothing while the old handler survives).
+      const incomplete = inbox.relay_status.filter(r => !r.complete)
+      if (incomplete.length) {
+        const reasons = incomplete.map(r => `${r.relay}: ${
+          r.error ? (r.ok ? `page ${r.pages} failed: ${r.error}` : r.error)
+            : r.truncated ? `truncated at ${inbox.limit} gift wraps; raise --limit`
+              : r.ties_beyond_cap ? 'gift wraps sharing one second may exceed what the relay returns per page'
+              : `stopped after ${r.pages} pages`}`)
+        const err = new Error(`handling markers need a complete inbox read; nothing was written (${reasons.join('; ')})`)
+        err.details = { relay_status: inbox.relay_status, truncated: inbox.truncated }
+        throw err
+      }
+      const message = findMessage(inbox, messageId)
+      const result = await changeHandling(ctx, inbox, message, handledBy)
       out({ ok: true, ...result, message })
       return
     }

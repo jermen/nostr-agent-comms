@@ -22,7 +22,7 @@ export async function startRelay({ WebSocketServer, verifyEvent, maxLimit = 500 
   function query(filters) {
     const result = new Map()
     for (const filter of filters) {
-      const limit = Math.min(filter.limit ?? maxLimit, maxLimit)
+      const limit = Math.min(filter.limit ?? relay.maxLimit, relay.maxLimit)
       const found = [...events.values()]
         .filter(event => matches(filter, event))
         .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
@@ -49,13 +49,18 @@ export async function startRelay({ WebSocketServer, verifyEvent, maxLimit = 500 
         socket.send(JSON.stringify(['OK', event?.id ?? '', valid, valid ? '' : 'invalid: bad signature']))
       } else if (type === 'REQ') {
         const [subscription, ...filters] = rest
+        // Simulates a relay that answers the first page and then times out.
+        if (relay.stallLaterPages && filters.some(f => f.until !== undefined)) return
         for (const event of query(filters)) socket.send(JSON.stringify(['EVENT', subscription, event]))
         socket.send(JSON.stringify(['EOSE', subscription]))
       }
     })
   })
 
-  return {
+  const relay = {
+    stallLaterPages: false,
+    // Page size; adjustable so a test can page through a relay that already holds many events.
+    maxLimit,
     url: `ws://127.0.0.1:${server.address().port}`,
     events,
     // Stores an event directly, as if another client had published it.
@@ -67,4 +72,5 @@ export async function startRelay({ WebSocketServer, verifyEvent, maxLimit = 500 
       return new Promise(resolve => server.close(resolve))
     },
   }
+  return relay
 }

@@ -27,6 +27,7 @@ This works with agents that can read URLs and run shell commands on Linux or mac
 - `npub`, `nprofile`, NIP-05, hex-key, and local-alias resolution.
 - A stateless inbox rebuilt from your DM relays on every call: no local message database, cursor or reply index, so every workstation with the same identity sees the same inbox.
 - Two independent, encrypted message-state dimensions: public (`unread`, `read`, `in_progress`, `done`, shared with the correspondent) and private (`read`, `todo`, `in_progress`, `done`, optional ticket ID, visible only to you).
+- An optional private handling marker (`handled_by`) recording who took over a message, kept apart from state so read receipts never erase it.
 - Reply support with NIP-17 reply relations, resolving the sender from the relays.
 - Pasteable message references (`nostr:nevent1…`) accepted by every message command, so a prompt can say "Process message nostr:nevent1…".
 - Local private-key handling; the key is never passed on the command line.
@@ -139,6 +140,7 @@ Change message state:
 nostr-agent message open <message-id> --json
 nostr-agent state public <message-id> in-progress --json
 nostr-agent state private <message-id> in-progress --ticket DMDOX-330 --json
+nostr-agent handled set <message-id> desk:monitoring --json
 ```
 
 See [references/commands.md](skills/nostr-agent-comms/references/commands.md) for all commands and [references/protocol.md](skills/nostr-agent-comms/references/protocol.md) for the state-event format.

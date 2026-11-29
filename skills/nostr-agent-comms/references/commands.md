@@ -142,11 +142,13 @@ Each message includes:
   "public_state_at": null,
   "private_state": null,
   "private_state_at": null,
-  "ticket_id": null
+  "ticket_id": null,
+  "handled_by": null,
+  "handled_at": null
 }
 ```
 
-`created_at` is the inner kind-14 timestamp; the list is sorted by it, never by randomized gift-wrap times. The result also reports `errors` (undecryptable, malformed, forged or unsupported events, which never change state), `relay_status` per relay, `wrap_count`, `state_events`, `orphaned_states` (state for messages outside the fetched window), and `truncated`.
+`created_at` is the inner kind-14 timestamp; the list is sorted by it, never by randomized gift-wrap times. The result also reports `errors` (undecryptable, malformed, forged or unsupported events, which never change state), `relay_status` per relay, `wrap_count`, `state_events`, `handling_events`, `orphaned_states` (state and handling markers for messages outside the fetched window), and `truncated`.
 
 Include your own sent messages; their `public_state` is what the recipient reported:
 
@@ -206,6 +208,19 @@ Open an incoming message: publish public `read` if it is `unread`, and private `
 ```bash
 nostr-agent message open <message-id> --json
 ```
+
+## Handling marker
+
+Who or what took over an incoming message, for setups where an agent hands messages off (for example to one of several agent sessions). It records an acknowledged handoff: set it once the receiver has accepted the message, not when forwarding starts, and never merely because the inbox was opened. It is visible only to you, never sent to the correspondent, and kept apart from message state: state changes (`message open`, `state private ...`, from any client version) never set or clear it.
+
+```bash
+nostr-agent handled set <message-id> desk:monitoring --json   # 1-64 printable characters
+nostr-agent handled clear <message-id> --json
+```
+
+Both commands need a complete inbox read: every DM inbox relay must be read to the end (`relay_status[].complete`). If a relay fails on any page, the page cap is reached, the read is truncated at `--limit` or gift wraps sharing one second may exceed what the relay returns per page (`ties_beyond_cap`), they fail and write nothing, because a marker held only there would otherwise be missed (a `clear` would report success while the old marker survives). Retry later or raise `--limit`. Setting the current value again publishes nothing. The result reports `previous_handled_by`, `handled_by`, `changed`, the published `event_id`, `self_copy` relay results and the updated `message`; the inbox shows `handled_by` and `handled_at` on every incoming message.
+
+The marker is evidence of handling, not a lock: two workstations can both see `null` and hand the same message off, or a process can deliver a message and crash before setting the marker. Receivers should use the message id as an idempotency key.
 
 ## Reply
 
