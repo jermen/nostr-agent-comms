@@ -924,8 +924,9 @@ function buildInbox(nostr, config, sk, selfPubkey, wraps) {
 // by a probe strictly below the boundary second, and only an empty probe ends the
 // history. Same-second ties: the stalled page asked for more wraps than it got, so
 // the boundary second is fully read unless the relay's cap is that small. That is
-// ruled out when an earlier page returned more; otherwise (and whenever the probe
-// still finds older wraps, which proves the cut) the read stays incomplete.
+// ruled out only when an earlier page returned more (no cap floor is assumed, so a
+// history read one wrap per page stays indeterminate); otherwise, and whenever the
+// probe still finds older wraps (which proves the cut), the read stays incomplete.
 async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeoutMs, byId) {
   const seenHere = new Map() // id -> created_at
   // ok: at least one page answered. complete: read to the end with nothing out of reach;
@@ -972,7 +973,9 @@ async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeou
     if (!returned || stalledPage) {
       // Nothing at or below the cursor: the history is exhausted. (A probe never repeats:
       // everything seen is newer than its bound.)
-      if (stalledPage > 1 && stalledPage >= largestPage) tiesCut = true
+      // No page ever showed the relay returning more wraps than this one: even a single
+      // wrap may be the cut of a second holding more (e.g. a message and its marker).
+      if (stalledPage >= largestPage) tiesCut = true
       status.complete = !tiesCut
       break
     }
@@ -1645,7 +1648,7 @@ async function main() {
         const reasons = incomplete.map(r => `${r.relay}: ${
           r.error ? (r.ok ? `page ${r.pages} failed: ${r.error}` : r.error)
             : r.truncated ? `truncated at ${inbox.limit} gift wraps; raise --limit`
-              : r.ties_beyond_cap ? 'more gift wraps share one second than the relay returns per page'
+              : r.ties_beyond_cap ? 'gift wraps sharing one second may exceed what the relay returns per page'
               : `stopped after ${r.pages} pages`}`)
         const err = new Error(`handling markers need a complete inbox read; nothing was written (${reasons.join('; ')})`)
         err.details = { relay_status: inbox.relay_status, truncated: inbox.truncated }

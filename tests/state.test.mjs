@@ -487,7 +487,7 @@ test('stateless inbox, public/private message state and reply', async t => {
       const before = relay3.events.size
       for (const args of [['handled', 'clear', tied], ['handled', 'set', tied, 'desk:new']]) {
         const refused = await run('c', args, { expected: 1 })
-        assert.match(refused.error, /share one second/)
+        assert.match(refused.error, /sharing one second may exceed/)
       }
       assert.equal(relay3.events.size, before)
       // A larger cap reads the whole second, and the write goes through.
@@ -507,9 +507,31 @@ test('stateless inbox, public/private message state and reply', async t => {
       assert.equal(end.ties_beyond_cap, true)
       await run('c', ['handled', 'set', lone, 'desk:new'], { expected: 1 })
       assert.equal(relay3.events.size, size)
-      // A single wrap is a complete history.
+      // Petr's cap-1 fixture: a message and its set marker in the same second look exactly
+      // like a lone wrap (the visible one repeats, the probe below is empty), so both
+      // histories are indeterminate for writes; read-only inbox still answers.
+      relay3.maxLimit = 1
       relay3.events.clear()
-      const single = message('Fourteenth request', base)
+      const paired = message('Fourteenth request', base)
+      marker(paired, base)
+      const pairedSize = relay3.events.size
+      for (const args of [['handled', 'clear', paired], ['handled', 'set', paired, 'desk:new']]) {
+        const refused = await run('c', args, { expected: 1 })
+        assert.match(refused.error, /sharing one second may exceed/)
+      }
+      assert.equal(relay3.events.size, pairedSize)
+      relay3.events.clear()
+      const single = message('Fifteenth request', base)
+      const singleSize = relay3.events.size
+      const lonely = await run('c', ['inbox'])
+      assert.equal(lonely.relay_status[0].complete, false)
+      assert.equal(find(lonely, single).content, 'Fifteenth request')
+      await run('c', ['handled', 'set', single, 'desk:new'], { expected: 1 })
+      assert.equal(relay3.events.size, singleSize)
+      // Once a page shows the relay returns more than one wrap, the lone boundary wrap is
+      // settled and the write goes through.
+      relay3.maxLimit = 10
+      message('Sixteenth request', base - 5)
       assert.equal((await run('c', ['handled', 'set', single, 'desk:new'])).changed, true)
     } finally {
       await relay3.close()
