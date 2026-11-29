@@ -973,9 +973,10 @@ async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeou
     if (!returned || stalledPage) {
       // Nothing at or below the cursor: the history is exhausted. (A probe never repeats:
       // everything seen is newer than its bound.)
-      // No page ever showed the relay returning more wraps than this one: even a single
-      // wrap may be the cut of a second holding more (e.g. a message and its marker).
-      if (stalledPage >= largestPage) tiesCut = true
+      // After a stalled page, no page ever showed the relay returning more wraps than it:
+      // even a single wrap may be the cut of a second holding more (e.g. a message and its
+      // marker). An empty first page has no boundary and nothing to doubt.
+      if (stalledPage > 0 && stalledPage >= largestPage) tiesCut = true
       status.complete = !tiesCut
       break
     }

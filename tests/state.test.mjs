@@ -533,6 +533,31 @@ test('stateless inbox, public/private message state and reply', async t => {
       relay3.maxLimit = 10
       message('Sixteenth request', base - 5)
       assert.equal((await run('c', ['handled', 'set', single, 'desk:new'])).changed, true)
+
+      // A new, empty inbox relay is complete at once (no boundary, no repeats), so it doesn't
+      // block writes while another relay holds the message and its whole history.
+      const relay4 = await startRelay({ WebSocketServer, verifyEvent: pure.verifyEvent })
+      try {
+        await fs.mkdir(path.join(root, 'c2'), { mode: 0o700 })
+        await fs.copyFile(path.join(root, 'c', 'key'), path.join(root, 'c2', 'key'))
+        await fs.chmod(path.join(root, 'c2', 'key'), 0o600)
+        const config = JSON.parse(await fs.readFile(path.join(root, 'c', 'config.json'), 'utf8'))
+        config.inbox_relays = [relay3.url, relay4.url]
+        await fs.writeFile(path.join(root, 'c2', 'config.json'), JSON.stringify(config), { mode: 0o600 })
+        const empty = (await run('c2', ['inbox'])).relay_status.find(r => r.relay === relay4.url)
+        assert.equal(empty.complete, true)
+        assert.equal(empty.ties_beyond_cap, undefined)
+        assert.equal((await run('c2', ['handled', 'clear', single])).previous_handled_by, 'desk:new')
+        // The clear's self-copy now makes relay 4 a one-wrap history, indeterminate by the
+        // rule above; empty it again to show set passes with an empty relay too.
+        assert.equal(relay4.events.size, 1)
+        await run('c2', ['handled', 'set', single, 'desk:again'], { expected: 1 })
+        relay4.events.clear()
+        assert.equal((await run('c2', ['handled', 'set', single, 'desk:again'])).changed, true)
+        assert.equal(find(await run('c', ['inbox']), single).handled_by, 'desk:again')
+      } finally {
+        await relay4.close()
+      }
     } finally {
       await relay3.close()
     }
