@@ -916,14 +916,30 @@ function buildInbox(nostr, config, sk, selfPubkey, wraps) {
 
 // Pages through each relay separately with `until`, because relays cap the
 // per-request limit (often at 100-500) below the requested inbox limit.
+//
+// `until` is inclusive, so every page after the first repeats the wraps of its
+// boundary second, and each request asks for the remaining budget plus those
+// repeats. A page that brings nothing new proves nothing by itself: the relay may
+// have filled its (unknown) cap with the repeats. Such a stalled page is followed
+// by a probe strictly below the boundary second, and only an empty probe ends the
+// history. Same-second ties: the stalled page asked for more wraps than it got, so
+// the boundary second is fully read unless the relay's cap is that small. That is
+// ruled out when an earlier page returned more; otherwise (and whenever the probe
+// still finds older wraps, which proves the cut) the read stays incomplete.
 async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeoutMs, byId) {
-  const seenHere = new Set()
-  // ok: at least one page answered. complete: read to the end (a page brought nothing new);
-  // a later page failing, the page cap or the limit leave it incomplete.
+  const seenHere = new Map() // id -> created_at
+  // ok: at least one page answered. complete: read to the end with nothing out of reach;
+  // a later page failing, the page cap, the limit or boundary ties possibly beyond the
+  // relay's cap leave it incomplete.
   const status = { relay, ok: false, complete: false, events: 0, pages: 0 }
   let until
+  let stalledPage = 0 // wraps on the last page that brought only repeats (0: not probing)
+  let largestPage = 0 // the most wraps a page that brought new ones returned
+  let tiesCut = false
   while (seenHere.size < limit && status.pages < MAX_RELAY_PAGES) {
-    const filter = { kinds: [KIND_GIFT_WRAP], '#p': [selfPubkey], limit: Math.min(RELAY_PAGE_LIMIT, limit - seenHere.size) }
+    let repeats = 0
+    if (until !== undefined && !stalledPage) for (const at of seenHere.values()) if (at === until) repeats += 1
+    const filter = { kinds: [KIND_GIFT_WRAP], '#p': [selfPubkey], limit: Math.min(RELAY_PAGE_LIMIT, limit - seenHere.size + repeats) }
     if (until !== undefined) filter.until = until
     const q = await queryWithAuth(nostr, pool, sk, [relay], filter, timeoutMs)
     status.pages += 1
@@ -933,24 +949,40 @@ async function fetchRelayWraps(nostr, pool, sk, relay, selfPubkey, limit, timeou
     }
     status.ok = true
     let fresh = 0
+    let returned = 0
     let oldest = Infinity
     for (const event of q.events) {
-      if (event.kind !== KIND_GIFT_WRAP || typeof event.id !== 'string' || seenHere.has(event.id)) continue
+      if (event.kind !== KIND_GIFT_WRAP || typeof event.id !== 'string') continue
       if (!event.tags?.some(t => t[0] === 'p' && t[1] === selfPubkey)) continue
-      seenHere.add(event.id)
-      fresh += 1
+      returned += 1
       oldest = Math.min(oldest, event.created_at)
+      if (seenHere.has(event.id)) continue
+      seenHere.set(event.id, event.created_at)
+      fresh += 1
       if (!byId.has(event.id)) byId.set(event.id, event)
     }
-    if (!fresh) {
-      status.complete = true
+    if (fresh) {
+      // A probe that finds older wraps proves the stalled page was cut inside one second.
+      if (stalledPage) tiesCut = true
+      stalledPage = 0
+      largestPage = Math.max(largestPage, returned)
+      until = oldest // inclusive: the boundary second's wraps repeat and are skipped above
+      continue
+    }
+    if (!returned || stalledPage) {
+      // Nothing at or below the cursor: the history is exhausted. (A probe never repeats:
+      // everything seen is newer than its bound.)
+      if (stalledPage > 1 && stalledPage >= largestPage) tiesCut = true
+      status.complete = !tiesCut
       break
     }
-    // Inclusive bound: events sharing the boundary second are deduplicated above.
-    until = oldest
+    stalledPage = returned
+    until = oldest - 1
   }
   status.events = seenHere.size
   status.truncated = seenHere.size >= limit
+  if (status.truncated || tiesCut) status.complete = false
+  if (tiesCut) status.ties_beyond_cap = true
   return status
 }
 
@@ -1613,6 +1645,7 @@ async function main() {
         const reasons = incomplete.map(r => `${r.relay}: ${
           r.error ? (r.ok ? `page ${r.pages} failed: ${r.error}` : r.error)
             : r.truncated ? `truncated at ${inbox.limit} gift wraps; raise --limit`
+              : r.ties_beyond_cap ? 'more gift wraps share one second than the relay returns per page'
               : `stopped after ${r.pages} pages`}`)
         const err = new Error(`handling markers need a complete inbox read; nothing was written (${reasons.join('; ')})`)
         err.details = { relay_status: inbox.relay_status, truncated: inbox.truncated }

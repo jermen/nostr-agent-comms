@@ -380,8 +380,11 @@ test('stateless inbox, public/private message state and reply', async t => {
     assert.match(truncated.error, /truncated at 1 gift wraps; raise --limit/)
     assert.equal(count(), before)
     assert.equal(find(await run('b', ['inbox']), target).handled_by, 'desk:hidden')
-    // With a complete read the clear goes through and every workstation agrees.
+    // With a complete read the clear goes through and every workstation agrees. (Full
+    // pages: relay 2 now holds nearly 20 pages of 3.)
+    relay2.maxLimit = 500
     assert.equal((await run('b', ['handled', 'clear', target])).previous_handled_by, 'desk:hidden')
+    relay2.maxLimit = 3
     assert.equal(find(await run('b', ['inbox']), target).handled_by, null)
   })
 
@@ -423,6 +426,94 @@ test('stateless inbox, public/private message state and reply', async t => {
     relay2.maxLimit = 3
     const capped = await run('b', ['handled', 'set', target, 'desk:capped'], { expected: 1 })
     assert.match(capped.error, /stopped after 20 pages/)
+  })
+
+  await t.test('18. a page of repeats is not the end of the history', async () => {
+    // A fresh identity C on its own relay with a page cap of 2, so every wrap's
+    // created_at is chosen here (wrapEvent randomizes it).
+    const relay3 = await startRelay({ WebSocketServer, verifyEvent: pure.verifyEvent, maxLimit: 2 })
+    try {
+      await run('c', ['bootstrap-relays', relay3.url])
+      await run('c', ['init', '--inbox', relay3.url])
+      const c = await run('c', ['whoami'])
+      const skA = await secretKey('a')
+      const skC = await secretKey('c')
+      const wrapAt = (rumorTemplate, author, createdAt) => {
+        const seal = nip59.createSeal(nip59.createRumor(rumorTemplate, author), author, c.pubkey)
+        const ephemeral = pure.generateSecretKey()
+        const content = nip44.encrypt(JSON.stringify(seal), nip44.getConversationKey(ephemeral, c.pubkey))
+        return pure.finalizeEvent({ kind: 1059, created_at: createdAt, content, tags: [['p', c.pubkey]] }, ephemeral)
+      }
+      const base = Math.floor(Date.now() / 1000) - 3600
+      const message = (text, at) => {
+        const wrap = wrapAt({ kind: 14, created_at: at, content: text, tags: [['p', c.pubkey]] }, skA, at)
+        relay3.inject(wrap)
+        return nip59.unwrapEvent(wrap, skC).id
+      }
+      const marker = (target, at) => relay3.inject(wrapAt({
+        kind: 78, created_at: at, content: JSON.stringify({ handled_by: 'desk:old' }),
+        tags: [['d', 'nostr-agent-message-handling-v1'], ['e', target], ['op', 'set']],
+      }, skC, at))
+      const handledBy = async id => find(await run('c', ['inbox']), id).handled_by
+
+      // Petr's fixture: wraps at seconds 3, 2 and 1, the marker at 1, a page cap of 2.
+      const target = message('Seventh request', base + 3)
+      message('Eighth request', base + 2)
+      marker(target, base + 1)
+      assert.equal(await handledBy(target), 'desk:old')
+      const stored = relay3.events.size
+      for (const args of [['handled', 'clear', target], ['handled', 'set', target, 'desk:new']]) {
+        // --limit 3: page 1 is [3, 2]; the next page asks for the repeat at 2 plus one more,
+        // so the marker at 1 is read; three wraps fill the limit, which refuses as truncated.
+        const truncated = await run('c', [...args, '--limit', '3'], { expected: 1 })
+        assert.match(truncated.error, /truncated at 3 gift wraps/)
+        assert.equal(relay3.events.size, stored)
+      }
+      // With room to spare the read ends on an empty probe below second 1: complete.
+      const status = (await run('c', ['inbox', '--limit', '5'])).relay_status[0]
+      assert.equal(status.complete, true)
+      assert.equal(status.events, 3)
+      assert.equal(await handledBy(target), 'desk:old')
+      const cleared = await run('c', ['handled', 'clear', target, '--limit', '5'])
+      assert.equal(cleared.previous_handled_by, 'desk:old')
+      assert.equal(cleared.changed, true)
+      assert.equal(await handledBy(target), null)
+
+      // Same-second ties: three wraps at one second fill pages of 2, so the third may be
+      // out of reach. The probe below that second finds older wraps, proving the cut.
+      const tied = message('Ninth request', base + 10)
+      message('Tenth request', base + 10)
+      message('Eleventh request', base + 10)
+      const before = relay3.events.size
+      for (const args of [['handled', 'clear', tied], ['handled', 'set', tied, 'desk:new']]) {
+        const refused = await run('c', args, { expected: 1 })
+        assert.match(refused.error, /share one second/)
+      }
+      assert.equal(relay3.events.size, before)
+      // A larger cap reads the whole second, and the write goes through.
+      relay3.maxLimit = 10
+      assert.equal((await run('c', ['handled', 'set', tied, 'desk:new'])).changed, true)
+      assert.equal(await handledBy(tied), 'desk:new')
+
+      // Ties at the very end of the history (nothing older to probe), as many as the
+      // largest page: the relay may have cut them, so the read is incomplete.
+      relay3.maxLimit = 2
+      relay3.events.clear()
+      const lone = message('Twelfth request', base)
+      message('Thirteenth request', base)
+      const size = relay3.events.size
+      const end = (await run('c', ['inbox'])).relay_status[0]
+      assert.equal(end.complete, false)
+      assert.equal(end.ties_beyond_cap, true)
+      await run('c', ['handled', 'set', lone, 'desk:new'], { expected: 1 })
+      assert.equal(relay3.events.size, size)
+      // A single wrap is a complete history.
+      relay3.events.clear()
+      const single = message('Fourteenth request', base)
+      assert.equal((await run('c', ['handled', 'set', single, 'desk:new'])).changed, true)
+    } finally {
+      await relay3.close()
+    }
   })
 
   await t.test('private state can be reopened and the ticket cleared', async () => {
